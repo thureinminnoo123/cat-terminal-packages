@@ -127,13 +127,16 @@ jobs:
           cat > "$RUNNER_TEMP/index.py" <<'PY'
           import email.utils, gzip, hashlib, os, pathlib, shutil, subprocess, sys
 
+          # The bootstrap has CAT's own fixes in these, so the repository must not replace them.
+          KEPT_FROM_BOOTSTRAP = {"termux-tools", "termux-exec"}
           debs, site = pathlib.Path(sys.argv[1]), pathlib.Path("site")
           entries = []
           for deb in sorted(debs.glob("*.deb")):
               def field(name):
                   return subprocess.run(["dpkg-deb", "-f", str(deb), name], check=True,
                                         capture_output=True, text=True).stdout.strip()
-              if field("Architecture") not in ("aarch64", "all") or field("Package").endswith("-static"):
+              if field("Architecture") not in ("aarch64", "all") or field("Package").endswith("-static") \
+                      or field("Package") in KEPT_FROM_BOOTSTRAP:
                   continue
               # ':' (from version epochs) is kept out of file names; apt reads the version from the index.
               target = site / "pool" / deb.name.replace(":", ".")
