@@ -1,0 +1,160 @@
+name: Patch CAT bootstrap
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SOURCE: https://github.com/thureinminnoo123/cat-terminal-packages/releases/download/bootstrap-v1/bootstrap-aarch64.zip
+      SOURCE_SHA256: b8cbce2faa9347fcb51f6497a71723d864ffc18d62d92290f4183b5688bd8a81
+      KEY_URL: https://thureinminnoo123.github.io/cat-terminal-packages/cat-repo.gpg
+      KEY_FINGERPRINT: F409128CE69596DEC42E0B83DF9FCCE5395B6E9C
+    steps:
+      - name: Download the released bootstrap and the repository key
+        run: |
+          curl -fsSL -o v1.zip "$SOURCE"
+          echo "$SOURCE_SHA256  v1.zip" | sha256sum -c
+          curl -fsSL -o cat-repo.gpg "$KEY_URL"
+          found=$(gpg --batch --with-colons --show-keys cat-repo.gpg | awk -F: '/^fpr/{print $10; exit}')
+          echo "Key fingerprint: $found"
+          test "$found" = "$KEY_FINGERPRINT"
+
+      - name: Patch (nothing is compiled)
+        run: |
+          cat > "$RUNNER_TEMP/pkg" <<'PKG_EOF'
+          #!/data/data/com.tyron.code/files/usr/bin/bash
+          # pkg for CAT Terminal. It uses only CAT's own repository; there are no mirrors to choose.
+          usage() {
+          	echo "Usage: pkg install|reinstall|uninstall|update|search|show|files|list-all|list-installed|autoclean|clean [args]"
+          }
+          command="${1-}"
+          [ "$#" -gt 0 ] && shift
+          case "$command" in
+          	install|in|i|add) apt update && exec apt install "$@" ;;
+          	reinstall) exec apt install --reinstall "$@" ;;
+          	uninstall|remove|rm|un) exec apt remove "$@" ;;
+          	update|up) exec apt update ;;
+          	search|se) exec apt search "$@" ;;
+          	show) exec apt show "$@" ;;
+          	files) exec dpkg -L "$@" ;;
+          	list-all) exec apt list "$@" ;;
+          	list-installed) exec apt list --installed "$@" ;;
+          	autoclean) exec apt autoclean ;;
+          	clean) exec apt clean ;;
+          	upgrade|full-upgrade)
+          		echo "pkg: upgrading is not supported yet; CAT's repository does not carry every installed package." >&2
+          		exit 1 ;;
+          	""|help|-h|--help) usage ;;
+          	*) usage >&2; exit 2 ;;
+          esac
+          PKG_EOF
+          cat > "$RUNNER_TEMP/patch.py" <<'PY'
+          import hashlib, pathlib, re
+
+          BAD_SHELL = b"LD_PRELOAD='' "
+          BAD_PYTHON = b'    env["LD_PRELOAD"] = ""\n'
+          SCRIPT = re.compile(r"(^|/)(DEBIAN|var/lib/dpkg/info)/([^/]+\.)?(preinst|postinst|prerm|postrm)$")
+
+
+          def fix_preload(name, data):
+              """CAT starts programs through the LD_PRELOAD library, so it must never be cleared."""
+              if SCRIPT.search(name):
+                  return data.replace(BAD_SHELL, b"")
+              if name.endswith("/debpython/files.py"):
+                  return data.replace(BAD_PYTHON, b"")
+              return data
+
+
+          def fix_md5sums(text, changed):
+              """changed maps a path inside the prefix to its new content."""
+              out = []
+              for line in text.decode().splitlines():
+                  digest, path = line.split(None, 1)
+                  for name, data in changed.items():
+                      if path == name or path.endswith("/usr/" + name):
+                          digest = hashlib.md5(data).hexdigest()
+                  out.append(f"{digest}  {path}\n")
+              return "".join(out).encode()
+
+          import sys, zipfile
+
+          source, target, key = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3]).read_bytes()
+          PREFIX = "/data/data/com.tyron.code/files/usr"
+          REPO = "https://thureinminnoo123.github.io/cat-terminal-packages"
+          # Shell scripts of termux-tools and termux-exec that were built with the official app's path.
+          OLD_PATH = (b"/data/data/com.termux/", b"/data/data/com.tyron.code/")
+          PKG = pathlib.Path(sys.argv[4]).read_bytes()
+          ADDED = {
+              "etc/apt/keyrings/cat-repo.gpg": key,
+              "etc/apt/sources.list": f"deb [signed-by={PREFIX}/etc/apt/keyrings/cat-repo.gpg] {REPO} stable main\n".encode(),
+          }
+
+
+          def is_text(data):
+              return b"\0" not in data[:8192]
+
+
+          with zipfile.ZipFile(source) as old:
+              entries = {i.filename: (i, old.read(i)) for i in old.infolist()}
+
+          changed, preload = {}, 0
+          for name, (info, data) in entries.items():
+              if info.is_dir() or name.startswith(("share/", "include/", "libexec/installed-tests/")) or not is_text(data):
+                  continue
+              new = fix_preload(name, data)
+              preload += new != data
+              if name == "bin/pkg":
+                  new = PKG
+              elif name.startswith(("bin/", "etc/", "var/service/")) or SCRIPT.search(name):
+                  new = new.replace(*OLD_PATH)
+              if new != data:
+                  changed[name] = new
+
+          if preload == 0 or "bin/pkg" not in changed:
+              sys.exit("the bootstrap is not the one this was written for")
+          for name, (info, data) in list(entries.items()):
+              if name.startswith("var/lib/dpkg/info/") and name.endswith(".md5sums"):
+                  new = fix_md5sums(data, changed)
+                  if new != data:
+                      entries[name] = (info, new)
+
+          with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as out:
+              for name, (info, data) in entries.items():
+                  info.compress_type = zipfile.ZIP_STORED if info.is_dir() else zipfile.ZIP_DEFLATED
+                  if name not in ADDED:
+                      out.writestr(info, changed.get(name, data), compresslevel=9)
+              for name, data in ADDED.items():
+                  out.writestr(name, data)
+          for name in sorted(changed):
+              print("patched", name)
+          print(f"LD_PRELOAD fixes: {preload}")
+          PY
+          python3 -I "$RUNNER_TEMP/patch.py" v1.zip bootstrap-aarch64.zip cat-repo.gpg "$RUNNER_TEMP/pkg"
+
+      - name: Check the zip
+        run: |
+          unzip -tq bootstrap-aarch64.zip
+          unzip -p bootstrap-aarch64.zip etc/apt/sources.list
+          unzip -p bootstrap-aarch64.zip bin/pkg | bash -n
+          size=$(stat -c %s bootstrap-aarch64.zip)
+          unpacked=$(unzip -l bootstrap-aarch64.zip | tail -n 1 | awk '{print $1}')
+          sha=$(sha256sum bootstrap-aarch64.zip | cut -d' ' -f1)
+          echo "$sha  bootstrap-aarch64.zip" > bootstrap-aarch64.zip.sha256
+          printf 'zip bytes: %s\nunpacked bytes: %s\nSHA-256: %s\n' "$size" "$unpacked" "$sha" | tee summary.txt
+
+      - name: Upload bootstrap
+        uses: actions/upload-artifact@v4
+        with:
+          name: cat-release-bootstrap-v2
+          path: |
+            bootstrap-aarch64.zip
+            bootstrap-aarch64.zip.sha256
+            summary.txt
+          if-no-files-found: error
+          compression-level: 0
