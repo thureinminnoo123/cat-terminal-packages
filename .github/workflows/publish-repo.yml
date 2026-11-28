@@ -33,11 +33,74 @@ jobs:
           run-id: ${{ inputs.packages_run_id }}
           github-token: ${{ github.token }}
 
-      - name: Build the repository
+      - name: Fix packages that clear LD_PRELOAD
         run: |
-          mkdir -p "$RUNNER_TEMP/debs" site/pool
+          mkdir -p "$RUNNER_TEMP/debs"
           tar -xf "$RUNNER_TEMP/in/cat-repo-debs-aarch64.tar" -C "$RUNNER_TEMP/debs"
           (cd "$RUNNER_TEMP/debs" && sha256sum -c --quiet SHA256SUMS)
+          cat > "$RUNNER_TEMP/patch.py" <<'PY'
+          import hashlib, pathlib, re
+
+          BAD_SHELL = b"LD_PRELOAD='' "
+          BAD_PYTHON = b'    env["LD_PRELOAD"] = ""\n'
+          SCRIPT = re.compile(r"(^|/)(DEBIAN|var/lib/dpkg/info)/([^/]+\.)?(preinst|postinst|prerm|postrm)$")
+
+
+          def fix_preload(name, data):
+              """CAT starts programs through the LD_PRELOAD library, so it must never be cleared."""
+              if SCRIPT.search(name):
+                  return data.replace(BAD_SHELL, b"")
+              if name.endswith("/debpython/files.py"):
+                  return data.replace(BAD_PYTHON, b"")
+              return data
+
+
+          def fix_md5sums(text, changed):
+              """changed maps a path inside the prefix to its new content."""
+              out = []
+              for line in text.decode().splitlines():
+                  digest, path = line.split(None, 1)
+                  for name, data in changed.items():
+                      if path == name or path.endswith("/usr/" + name):
+                          digest = hashlib.md5(data).hexdigest()
+                  out.append(f"{digest}  {path}\n")
+              return "".join(out).encode()
+
+          import subprocess, sys, tempfile
+
+          total = 0
+          for deb in sorted(pathlib.Path(sys.argv[1]).glob("*.deb")):
+              with tempfile.TemporaryDirectory() as work:
+                  tree = pathlib.Path(work) / "tree"
+                  subprocess.run(["dpkg-deb", "-R", str(deb), str(tree)], check=True)
+                  changed = {}
+                  for path in tree.rglob("*"):
+                      if path.is_symlink() or not path.is_file():
+                          continue
+                      name = path.relative_to(tree).as_posix()
+                      if not (SCRIPT.search(name) or name.endswith("/debpython/files.py")):
+                          continue
+                      old = path.read_bytes()
+                      new = fix_preload(name, old)
+                      if new != old:
+                          path.write_bytes(new)  # keeps the mode
+                          changed[name.split("/usr/", 1)[-1]] = new
+                  if not changed:
+                      continue
+                  sums = tree / "DEBIAN" / "md5sums"
+                  if sums.is_file():
+                      sums.write_bytes(fix_md5sums(sums.read_bytes(), changed))
+                  subprocess.run(["dpkg-deb", "--root-owner-group", "-Zxz", "-b", str(tree), str(deb)],
+                                 check=True, stdout=subprocess.DEVNULL)
+                  total += 1
+                  print(f"patched {deb.name}: {', '.join(sorted(changed))}")
+          print(f"patched {total} deb files")
+          PY
+          python3 -I "$RUNNER_TEMP/patch.py" "$RUNNER_TEMP/debs"
+
+      - name: Build the repository
+        run: |
+          mkdir -p site/pool
           cat > "$RUNNER_TEMP/index.py" <<'PY'
           import email.utils, gzip, hashlib, os, pathlib, shutil, subprocess, sys
 
