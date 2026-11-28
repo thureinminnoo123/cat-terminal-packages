@@ -3,8 +3,8 @@ name: Publish CAT apt repo
 on:
   workflow_dispatch:
     inputs:
-      packages_run_id:
-        description: Run ID that has the cat-repo-debs-aarch64 artifact
+      packages_run_ids:
+        description: Run IDs of ALL package builds, oldest first, separated by commas
         required: true
 
 permissions:
@@ -25,19 +25,37 @@ jobs:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
-      - name: Download debs
-        uses: actions/download-artifact@v4
-        with:
-          name: cat-repo-debs-aarch64
-          path: ${{ runner.temp }}/in
-          run-id: ${{ inputs.packages_run_id }}
-          github-token: ${{ github.token }}
+      # Every listed run goes into the repository, so list all earlier ones again, oldest first.
+      # When two runs have a file of the same name, the one listed first is kept.
+      - name: Download and collect debs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_IDS: ${{ inputs.packages_run_ids }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/debs"
+          n=0
+          for id in ${RUN_IDS//,/ }; do
+            [[ "$id" =~ ^[0-9]+$ ]] || { echo "::error::not a run ID: $id"; exit 1; }
+            n=$((n + 1))
+            got="$RUNNER_TEMP/in/$n"
+            gh run download "$id" --repo "$GITHUB_REPOSITORY" --pattern 'cat-*-debs-aarch64' --dir "$got"
+            found=0
+            while IFS= read -r tarfile; do
+              part=$(mktemp -d)
+              tar -xf "$tarfile" -C "$part"
+              (cd "$part" && sha256sum -c --quiet SHA256SUMS)
+              for deb in "$part"/*.deb; do
+                [ -e "$RUNNER_TEMP/debs/$(basename "$deb")" ] || cp "$deb" "$RUNNER_TEMP/debs/"
+              done
+              found=1
+            done < <(find "$got" -name 'cat-*-debs-aarch64.tar')
+            test "$found" -eq 1 || { echo "::error::run $id has no package artifact"; exit 1; }
+            echo "after run $id: $(ls "$RUNNER_TEMP"/debs/*.deb | wc -l) deb files"
+          done
+          test "$n" -ge 1
 
       - name: Fix packages that clear LD_PRELOAD
         run: |
-          mkdir -p "$RUNNER_TEMP/debs"
-          tar -xf "$RUNNER_TEMP/in/cat-repo-debs-aarch64.tar" -C "$RUNNER_TEMP/debs"
-          (cd "$RUNNER_TEMP/debs" && sha256sum -c --quiet SHA256SUMS)
           cat > "$RUNNER_TEMP/patch.py" <<'PY'
           import hashlib, pathlib, re
 
