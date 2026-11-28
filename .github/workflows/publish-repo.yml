@@ -87,6 +87,11 @@ jobs:
                           changed[name.split("/usr/", 1)[-1]] = new
                   if not changed:
                       continue
+                  # Some debs carry scripts without the execute bit, which dpkg-deb refuses to pack.
+                  for script in ("preinst", "postinst", "prerm", "postrm", "config"):
+                      path = tree / "DEBIAN" / script
+                      if path.is_file():
+                          path.chmod(0o755)
                   sums = tree / "DEBIAN" / "md5sums"
                   if sums.is_file():
                       sums.write_bytes(fix_md5sums(sums.read_bytes(), changed))
