@@ -1,0 +1,247 @@
+name: Collect CAT package sources
+
+# GPL and similar licences: whoever hands out the binaries must also offer their source.
+# This gathers, for every package in the apt repository (and the two kept only in the
+# bootstrap), the upstream source, the build recipes with their patches, and CAT's workflows.
+on:
+  workflow_dispatch:
+    inputs:
+      commits:
+        description: termux-packages commits that packages were built from (comma separated)
+        default: 2c85acb42b2ca1f884566cbd45aa716c37b3426b
+        required: true
+      release_tag:
+        description: release to create for the sources
+        default: sources-1
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Check out CAT's workflows
+        uses: actions/checkout@v4
+        with:
+          path: cat
+          persist-credentials: false
+
+      - name: Fetch the build recipes
+        env:
+          COMMITS: ${{ inputs.commits }}
+        run: |
+          mkdir -p out/recipes recipes
+          n=0
+          for commit in ${COMMITS//,/ }; do
+            [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::not a full commit hash: $commit"; exit 1; }
+            n=$((n + 1))
+            git init -q "recipes/$n"
+            git -C "recipes/$n" fetch -q --depth 1 https://github.com/termux/termux-packages "$commit"
+            git -C "recipes/$n" checkout -q FETCH_HEAD
+            git -C "recipes/$n" archive --format=tar.gz --prefix="termux-packages-$commit/" \
+              -o "$PWD/out/recipes/termux-packages-$commit.tar.gz" HEAD
+          done
+          tar -czf out/recipes/cat-workflows.tar.gz -C cat .github
+
+      - name: Download the sources
+        run: |
+          cat > "$RUNNER_TEMP/collect.py" <<'PY'
+          import hashlib, os, pathlib, shutil, subprocess, sys, urllib.request
+
+          INDEX = "https://thureinminnoo123.github.io/cat-terminal-packages/dists/stable/main/binary-aarch64/Packages"
+          # In the bootstrap but deliberately not in the repository.
+          BOOTSTRAP_ONLY = [("termux-tools", "1.46.0+really1.45.0-1"), ("termux-exec", "1:2.5.0-1")]
+          # CAT's own program: its source is inside pty-helper.yml, which is in cat-workflows.tar.gz.
+          OWN = {"cat-pty"}
+          SHOW = r'''
+          TERMUX_ARCH=aarch64 TERMUX_ARCH_BITS=64 TERMUX_PKG_API_LEVEL=24
+          TERMUX_PREFIX=/data/data/com.tyron.code/files/usr TERMUX_PKG_BUILDER_DIR=$(dirname "$1")
+          . "$1" >/dev/null 2>&1
+          printf 'V\t%s\n' "${TERMUX_PKG_VERSION[@]}"
+          printf 'R\t%s\n' "${TERMUX_PKG_REVISION-}"
+          printf 'U\t%s\n' "${TERMUX_PKG_SRCURL[@]}"
+          printf 'S\t%s\n' "${TERMUX_PKG_SHA256[@]}"
+          printf 'B\t%s\n' "${TERMUX_PKG_GIT_BRANCH-}"
+          '''
+
+
+          def packages(text):
+              for block in text.split("\n\n"):
+                  fields = dict(l.split(": ", 1) for l in block.splitlines() if ": " in l and not l.startswith(" "))
+                  if "Package" in fields:
+                      yield fields["Package"], fields["Version"]
+
+
+          def find_recipe(tree, name):
+              """The build.sh that makes the package called name, or None."""
+              for group in ("packages", "root-packages", "x11-packages"):
+                  script = tree / group / name / "build.sh"
+                  if script.is_file():
+                      return script
+              for sub in sorted(tree.glob(f"*packages/*/{name}.subpackage.sh")):
+                  return sub.parent / "build.sh"
+              # "-static" and similar names the build makes without a file of their own.
+              return None
+
+
+          def read_recipe(script):
+              result = subprocess.run(["bash", "-c", SHOW, "show", str(script.resolve())], capture_output=True, text=True,
+                                      env={"PATH": os.environ["PATH"]}, cwd=script.parent, timeout=60)
+              values = {k: [] for k in "VRUSB"}
+              for line in result.stdout.splitlines():
+                  key, _, value = line.partition("\t")
+                  if key in values and value:
+                      values[key].append(value)
+              return values
+
+
+          def deb_version(values):
+              version = values["V"][0] if values["V"] else ""
+              revision = values["R"][0] if values["R"] else "0"
+              return f"{version}-{revision}" if revision != "0" or "-" in version else version
+
+
+          def download(url, sha, target, branch, version):
+              if url.startswith("git+"):
+                  work = target.with_suffix("")
+                  ref = branch or f"v{version.split(':')[-1]}"
+                  subprocess.run(["git", "clone", "-q", "--depth", "1", "--branch", ref, "--recurse-submodules",
+                                  "--shallow-submodules", url[4:], str(work)], check=True, timeout=900)
+                  shutil.make_archive(str(work), "gztar", work.parent, work.name)
+                  shutil.rmtree(work)
+                  return
+              error = None
+              for attempt in range(3):
+                  try:
+                      request = urllib.request.Request(url, headers={"User-Agent": "cat-sources"})
+                      digest = hashlib.sha256()
+                      with urllib.request.urlopen(request, timeout=120) as response, open(target, "wb") as out:
+                          while chunk := response.read(1 << 20):
+                              digest.update(chunk)
+                              out.write(chunk)
+                      if sha not in ("", "SKIP_CHECKSUM") and digest.hexdigest() != sha:
+                          raise ValueError("checksum differs")
+                      return
+                  except Exception as e:
+                      error = e
+                      target.unlink(missing_ok=True)
+              raise error
+
+
+          def main(resolve_only, listed):
+              trees = sorted(pathlib.Path("recipes").iterdir())
+              sources = pathlib.Path("out/sources")
+              sources.mkdir(parents=True, exist_ok=True)
+              done, rows, problems = {}, [], 0
+              for name, version in sorted(set(listed)):
+                  if name in OWN:
+                      rows.append((name, version, "own source, in cat-workflows.tar.gz"))
+                      continue
+                  match, seen = None, []
+                  for tree in trees:
+                      script = find_recipe(tree, name)
+                      if script is None and name.endswith("-static"):
+                          script = find_recipe(tree, name[:-7])
+                      if script is None:
+                          continue
+                      values = read_recipe(script)
+                      seen.append(deb_version(values))
+                      if deb_version(values) == version:
+                          match = (script, values)
+                          break
+                  if match is None:
+                      rows.append((name, version, "PROBLEM: " + (f"recipe has {', '.join(seen)}" if seen else "no recipe")))
+                      problems += 1
+                      continue
+                  script, values = match
+                  key = (script.parent.name, version)
+                  if key not in done:
+                      state = "ok"
+                      urls = values["U"]
+                      if not urls:
+                          state = "ok (source is in the recipe folder)"
+                      for i, url in enumerate(urls if not resolve_only else []):
+                          sha = values["S"][i] if i < len(values["S"]) else ""
+                          if url.startswith("file://"):
+                              continue
+                          file = url.split("?")[0].rstrip("/").rsplit("/", 1)[-1]
+                          suffix = ".tar.gz" if url.startswith("git+") else ""
+                          target = sources / f"{script.parent.name}_{i}_{file}{suffix}".replace(":", ".")
+                          try:
+                              own = values["V"][i] if i < len(values["V"]) else values["V"][0]
+                              download(url, sha, target, (values["B"] or [""])[0], own)
+                          except Exception as e:
+                              state = f"PROBLEM: {url} ({e})"
+                      done[key] = state
+                  if done[key].startswith("PROBLEM"):
+                      problems += 1
+                  rows.append((name, version, f"{script.parent.name}: {done[key]}"))
+              pathlib.Path("out/MANIFEST.tsv").write_text("".join("\t".join(r) + "\n" for r in rows))
+              for row in rows:
+                  if "PROBLEM" in row[2]:
+                      print(*row, sep="  ")
+              print(f"binary packages: {len(rows)}, with problems: {problems}")
+              return problems
+
+
+          if __name__ == "__main__":
+              with urllib.request.urlopen(INDEX, timeout=60) as response:
+                  index = list(packages(response.read().decode()))
+              sys.exit(1 if main(False, index + BOOTSTRAP_ONLY) else 0)
+          PY
+          python3 -I "$RUNNER_TEMP/collect.py"
+
+      # Runs after a failure too: the list of what is missing is what is needed then.
+      - name: Pack
+        if: always()
+        run: |
+          test -f out/MANIFEST.tsv || exit 0
+          cp out/MANIFEST.tsv .
+          tar -cf - -C out . | split -b 1800M -d - cat-sources.tar.part
+          sha256sum cat-sources.tar.part* | tee SHA256SUMS
+          ls -lh cat-sources.tar.part*
+
+      - name: Upload the list
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cat-sources-manifest
+          path: MANIFEST.tsv
+          if-no-files-found: warn
+
+      - name: Upload the sources
+        uses: actions/upload-artifact@v4
+        with:
+          name: cat-sources
+          path: |
+            cat-sources.tar.part*
+            MANIFEST.tsv
+            SHA256SUMS
+          compression-level: 0
+          retention-days: 7
+
+  # Only this job can write to the repository, and it runs none of the downloaded recipes.
+  release:
+    needs: collect
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - name: Download
+        uses: actions/download-artifact@v4
+        with:
+          name: cat-sources
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          sha256sum -c --quiet SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --latest=false \
+            --title "Package sources ($TAG)" \
+            --notes "Source code, build recipes and patches for the CAT Terminal packages. See MANIFEST.tsv. To unpack: cat cat-sources.tar.part* | tar -x" \
+            cat-sources.tar.part* MANIFEST.tsv SHA256SUMS
