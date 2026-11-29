@@ -1,0 +1,247 @@
+name: Build CAT PTY helper
+
+# cat-pty is CAT Terminal's own small program that gives the shell a real terminal (PTY).
+# It is built with the NDK and packaged for the CAT apt repository. It takes a few minutes.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pty:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      VERSION: 0.1.0
+    steps:
+      - name: Write the source
+        run: |
+          cat > cat-pty.c <<'SOURCE'
+          /*
+           * cat-pty: runs a program on a pseudo-terminal for a parent that only has pipes.
+           *
+           * usage: cat-pty [-r rows] [-c cols] [-k] -- program [arguments...]
+           *
+           * stdin carries frames: 1 byte type, 2 bytes length (big endian), payload.
+           *   'D'  bytes typed at the terminal
+           *   'R'  new size: rows and columns, 2 bytes each (big endian)
+           * stdout is whatever the program writes to the terminal, unchanged.
+           *
+           * When stdin ends the program is hung up, as when a terminal window closes; -k keeps it running instead.
+           * The exit status is the program's, or 128 + the signal that ended it.
+           */
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <poll.h>
+          #include <pty.h>
+          #include <signal.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/ioctl.h>
+          #include <sys/wait.h>
+          #include <termios.h>
+          #include <unistd.h>
+
+          #define HEADER 3
+          #define MAX_PAYLOAD 65535
+
+          /* Frames read from stdin but not yet handled. */
+          static unsigned char frames[HEADER + MAX_PAYLOAD];
+          static size_t have;
+          /* How much of the leading 'D' frame's payload has reached the terminal. */
+          static size_t sent;
+
+          static int write_all(int fd, const unsigned char *data, size_t size) {
+              while (size > 0) {
+                  ssize_t n = write(fd, data, size);
+                  if (n < 0) {
+                      if (errno == EINTR) continue;
+                      return -1;
+                  }
+                  data += n;
+                  size -= (size_t)n;
+              }
+              return 0;
+          }
+
+          /* Handles complete frames. Returns 1 while terminal input is waiting for room, otherwise 0. */
+          static int handle_frames(int master) {
+              for (;;) {
+                  if (have < HEADER) return 0;
+                  size_t length = ((size_t)frames[1] << 8) | frames[2];
+                  if (have < HEADER + length) return 0;
+                  const unsigned char *payload = frames + HEADER;
+                  if (frames[0] == 'D') {
+                      while (sent < length) {
+                          ssize_t n = write(master, payload + sent, length - sent);
+                          if (n < 0) {
+                              if (errno == EINTR) continue;
+                              if (errno == EAGAIN) return 1;
+                              break; /* the terminal is gone */
+                          }
+                          sent += (size_t)n;
+                      }
+                  } else if (frames[0] == 'R' && length == 4) {
+                      struct winsize size = {0};
+                      size.ws_row = (unsigned short)((payload[0] << 8) | payload[1]);
+                      size.ws_col = (unsigned short)((payload[2] << 8) | payload[3]);
+                      /* The kernel tells the foreground programs with SIGWINCH. */
+                      if (size.ws_row > 0 && size.ws_col > 0) ioctl(master, TIOCSWINSZ, &size);
+                  }
+                  sent = 0;
+                  have -= HEADER + length;
+                  memmove(frames, frames + HEADER + length, have);
+              }
+          }
+
+          static int number(const char *text) {
+              int value = atoi(text);
+              return value > 0 && value <= 10000 ? value : 0;
+          }
+
+          int main(int argc, char **argv) {
+              struct winsize size = {0};
+              size.ws_row = 24;
+              size.ws_col = 80;
+              int keep = 0, option;
+              while ((option = getopt(argc, argv, "+r:c:k")) != -1) {
+                  if (option == 'r' && number(optarg)) size.ws_row = (unsigned short)number(optarg);
+                  else if (option == 'c' && number(optarg)) size.ws_col = (unsigned short)number(optarg);
+                  else if (option == 'k') keep = 1;
+                  else goto usage;
+              }
+              if (optind >= argc) goto usage;
+
+              int master;
+              pid_t child = forkpty(&master, NULL, NULL, &size);
+              if (child < 0) {
+                  perror("cat-pty: forkpty");
+                  return 126;
+              }
+              if (child == 0) {
+                  /* Dispositions a parent may have ignored must not be inherited by the terminal's programs. */
+                  const int signals[] = {SIGINT, SIGQUIT, SIGPIPE, SIGHUP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU};
+                  for (size_t i = 0; i < sizeof signals / sizeof *signals; i++) signal(signals[i], SIG_DFL);
+                  sigset_t none;
+                  sigemptyset(&none);
+                  sigprocmask(SIG_SETMASK, &none, NULL);
+                  execvp(argv[optind], argv + optind);
+                  fprintf(stderr, "cat-pty: %s: %s\n", argv[optind], strerror(errno));
+                  _exit(127);
+              }
+
+              signal(SIGPIPE, SIG_IGN);
+              fcntl(master, F_SETFL, fcntl(master, F_GETFL) | O_NONBLOCK);
+
+              int input_open = 1, blocked = 0, hang_up = 0, exited = 0, status = 0, drain = 0;
+              unsigned char output[8192];
+              while (!hang_up) {
+                  struct pollfd fds[2];
+                  fds[0].fd = master;
+                  fds[0].events = (short)(POLLIN | (blocked ? POLLOUT : 0));
+                  /* Not read while input is waiting, so the parent is held back instead of memory growing. */
+                  fds[1].fd = input_open && !blocked ? STDIN_FILENO : -1;
+                  fds[1].events = POLLIN;
+                  fds[0].revents = fds[1].revents = 0;
+                  if (poll(fds, 2, 100) < 0) {
+                      if (errno == EINTR) continue;
+                      break;
+                  }
+                  if (fds[1].revents) {
+                      ssize_t n = read(STDIN_FILENO, frames + have, sizeof frames - have);
+                      if (n > 0) {
+                          have += (size_t)n;
+                          blocked = handle_frames(master);
+                      } else if (n == 0 || (errno != EINTR && errno != EAGAIN)) {
+                          input_open = 0;
+                          if (!keep) hang_up = 1;
+                      }
+                  }
+                  if (fds[0].revents & POLLOUT) blocked = handle_frames(master);
+                  if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+                      ssize_t n = read(master, output, sizeof output);
+                      if (n > 0) {
+                          if (write_all(STDOUT_FILENO, output, (size_t)n) < 0) hang_up = 1;
+                      } else if (n == 0 || (errno != EINTR && errno != EAGAIN)) {
+                          break; /* every program has closed the terminal */
+                      }
+                  }
+                  if (!exited && waitpid(child, &status, WNOHANG) == child) exited = 1;
+                  /* A background program may keep the terminal open; give the last output a moment, then leave. */
+                  if (exited && ++drain > 5 && !(fds[0].revents & POLLIN)) break;
+                  if (exited && drain > 50) break;
+              }
+
+              close(master); /* hangs up whatever is still on the terminal */
+              if (!exited) {
+                  if (hang_up) kill(-child, SIGHUP);
+                  for (int i = 0; i < 20 && !exited; i++) {
+                      if (waitpid(child, &status, WNOHANG) == child) exited = 1;
+                      else usleep(100 * 1000);
+                  }
+                  if (!exited) {
+                      kill(-child, SIGKILL);
+                      waitpid(child, &status, 0);
+                  }
+              }
+              if (WIFEXITED(status)) return WEXITSTATUS(status);
+              return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
+
+          usage:
+              fprintf(stderr, "usage: cat-pty [-r rows] [-c cols] [-k] -- program [arguments...]\n");
+              return 2;
+          }
+          SOURCE
+
+      - name: Smoke test on the build machine
+        run: |
+          gcc -O2 -Wall -Wextra -o cat-pty-host cat-pty.c -lutil
+          set +e
+          out=$(timeout 20 ./cat-pty-host -k -r 30 -c 90 -- sh -c 'tty; stty size; exit 7' </dev/null)
+          status=$?
+          set -e
+          echo "$out"
+          test "$status" -eq 7
+          grep -q '/dev/pts/' <<<"$out"
+          grep -q '30 90' <<<"$out"
+
+      - name: Build for Android arm64
+        run: |
+          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$bin/aarch64-linux-android26-clang" -O2 -Wall -Wextra -fPIE -pie \
+            -Wl,-z,max-page-size=16384 -o cat-pty cat-pty.c
+          "$bin/llvm-strip" cat-pty
+          "$bin/llvm-readelf" -h cat-pty | grep -E 'Class|Machine|Type'
+          ls -l cat-pty
+
+      - name: Make the deb package
+        run: |
+          prefix=root/data/data/com.tyron.code/files/usr
+          mkdir -p "$prefix/bin" root/DEBIAN out
+          install -m 755 cat-pty "$prefix/bin/cat-pty"
+          {
+            echo "Package: cat-pty"
+            echo "Version: $VERSION"
+            echo "Architecture: aarch64"
+            echo "Maintainer: CAT Terminal"
+            echo "Section: utils"
+            echo "Description: PTY helper for CAT Terminal"
+          } > root/DEBIAN/control
+          (cd root && find data -type f -exec md5sum {} + > DEBIAN/md5sums)
+          chmod -R u=rwX,go=rX root
+          dpkg-deb --root-owner-group -Zxz -b root "out/cat-pty_${VERSION}_aarch64.deb"
+          dpkg-deb -I out/*.deb
+          dpkg-deb -c out/*.deb
+          (cd out && sha256sum -- *.deb) > SHA256SUMS
+          tar -cf cat-pty-debs-aarch64.tar -C out . -C .. SHA256SUMS
+
+      - name: Upload the deb package
+        uses: actions/upload-artifact@v4
+        with:
+          name: cat-pty-debs-aarch64
+          path: cat-pty-debs-aarch64.tar
+          if-no-files-found: error
+          compression-level: 0
