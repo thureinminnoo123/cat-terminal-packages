@@ -1,62 +1,60 @@
-name: Back up CAT packages
+name: Collect CAT base packages
 
-# Actions artifacts are deleted after 90 days at most. This copies the built packages into a release, which
-# stays until it is deleted. "Publish CAT apt repo" accepts it as release:TAG.
-
+# Nothing is compiled. The bootstrap build already made these debs; this puts them in the
+# form publish-repo.yml reads, so the repository can offer every installed package.
 on:
   workflow_dispatch:
     inputs:
-      packages_run_ids:
-        description: Run IDs of the package builds to keep, oldest first, comma separated
-        required: true
-      tag:
-        description: New release tag
-        default: packages-backup-1
+      bootstrap_run_id:
+        description: run ID of the successful "Build CAT bootstrap" run
         required: true
 
 permissions:
-  contents: write
+  contents: read
   actions: read
 
 jobs:
-  backup:
+  collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
-      - name: Download the packages
+      - name: Download the bootstrap build's debs
         env:
           GH_TOKEN: ${{ github.token }}
-          RUN_IDS: ${{ inputs.packages_run_ids }}
+          RUN_ID: ${{ inputs.bootstrap_run_id }}
         run: |
-          mkdir -p "$RUNNER_TEMP/assets"
-          n=0
-          for id in ${RUN_IDS//,/ }; do
-            [[ "$id" =~ ^[0-9]+$ ]] || { echo "::error::not a run ID: $id"; exit 1; }
-            n=$((n + 1))
-            got="$RUNNER_TEMP/in/$n"
-            gh run download "$id" --repo "$GITHUB_REPOSITORY" --pattern 'cat-*-debs-aarch64' --dir "$got"
-            found=0
-            while IFS= read -r tarfile; do
-              part=$(mktemp -d)
-              tar -xf "$tarfile" -C "$part"
-              (cd "$part" && sha256sum -c --quiet SHA256SUMS)
-              rm -rf "$part"
-              # The number keeps the order, which decides between two files of the same name.
-              cp "$tarfile" "$RUNNER_TEMP/assets/$(printf '%02d' "$n")-$id-$(basename "$tarfile")"
-              found=1
-            done < <(find "$got" -name 'cat-*-debs-aarch64.tar')
-            test "$found" -eq 1 || { echo "::error::run $id has no package artifact"; exit 1; }
-          done
-          test "$n" -ge 1
-          ls -l "$RUNNER_TEMP/assets"
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::the run ID must be a number"; exit 1; }
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name debs-aarch64 --dir "$RUNNER_TEMP/in"
 
-      # An existing tag makes this fail, so an earlier backup is never overwritten.
-      - name: Create the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_IDS: ${{ inputs.packages_run_ids }}
-          TAG: ${{ inputs.tag }}
+      - name: Pack and check
         run: |
-          [[ "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "::error::bad tag"; exit 1; }
-          gh release create "$TAG" "$RUNNER_TEMP"/assets/*.tar --repo "$GITHUB_REPOSITORY" --latest=false \
-            --title "CAT package backup ($TAG)" --notes "Built packages from runs: $RUN_IDS"
+          mkdir -p "$RUNNER_TEMP/out" "$RUNNER_TEMP/debs"
+          tar -xf "$RUNNER_TEMP/in/debs-aarch64.tar" -C "$RUNNER_TEMP/out"
+          find "$RUNNER_TEMP/out" -type f -name '*.deb' ! -name '*-static_*' \
+            -exec cp -t "$RUNNER_TEMP/debs" -- {} +
+          : > "$RUNNER_TEMP/names"
+          for deb in "$RUNNER_TEMP"/debs/*.deb; do
+            dpkg-deb -f "$deb" Package >> "$RUNNER_TEMP/names"
+          done
+          missing=""
+          for p in apt command-not-found debianutils dos2unix dpkg ed git inetutils krb5 ldns libdb \
+                   libedit libmagic libmd libresolv-wrapper libtirpc lsof nano net-tools openssh \
+                   openssh-sftp-server patch termux-auth termux-keyring termux-licenses unzip xxhash; do
+            grep -qxF "$p" "$RUNNER_TEMP/names" || missing="$missing $p"
+          done
+          echo "deb files: $(ls "$RUNNER_TEMP"/debs/*.deb | wc -l)"
+          (cd "$RUNNER_TEMP/debs" && sha256sum -- *.deb) > "$RUNNER_TEMP/SHA256SUMS"
+          tar -cf cat-base-debs-aarch64.tar -C "$RUNNER_TEMP/debs" . -C "$RUNNER_TEMP" SHA256SUMS
+          ls -lh cat-base-debs-aarch64.tar
+          if [ -n "$missing" ]; then
+            echo "::error::missing packages:$missing"
+            exit 1
+          fi
+          echo "All needed packages are here."
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: cat-base-debs-aarch64
+          path: cat-base-debs-aarch64.tar
+          compression-level: 0
